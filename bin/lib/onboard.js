@@ -18,6 +18,7 @@ const {
   getLocalProviderValidationBaseUrl,
   getOllamaModelOptions,
   getOllamaWarmupCommand,
+  parseOllamaList,
   validateOllamaModel,
   validateLocalProvider,
 } = require("./local-inference");
@@ -1205,8 +1206,8 @@ async function promptInputModel(label, defaultModel, validator = null) {
   }
 }
 
-async function promptOllamaModel(gpu = null) {
-  const installed = getOllamaModelOptions(runCapture);
+async function promptOllamaModel(gpu = null, overrideModels = null) {
+  const installed = overrideModels || getOllamaModelOptions(runCapture);
   const options = installed.length > 0 ? installed : getBootstrapOllamaModelOptions(gpu);
   const defaultModel = getDefaultOllamaModel(runCapture, gpu);
   const defaultIndex = Math.max(0, options.indexOf(defaultModel));
@@ -1992,10 +1993,16 @@ async function setupNim(gpu) {
   let endpointUrl = REMOTE_PROVIDER_CONFIG.build.endpointUrl;
   let credentialEnv = REMOTE_PROVIDER_CONFIG.build.credentialEnv;
   let preferredInferenceApi = null;
+  let useWinOllama = false;
 
   // Detect local inference options
   const hasOllama = !!runCapture("command -v ollama", { ignoreError: true });
   const ollamaRunning = !!runCapture("curl -sf http://localhost:11434/api/tags 2>/dev/null", { ignoreError: true });
+  // On WSL2, check if Ollama is running on the Windows host (reachable from
+  // Docker via host-gateway even though WSL localhost can't reach it).
+  const winOllamaRunning = isWsl()
+    ? !!runCapture("cmd.exe /c \"curl -sf http://localhost:11434/api/tags\" 2>/dev/null", { ignoreError: true })
+    : false;
   const vllmRunning = !!runCapture("curl -sf http://localhost:8000/v1/models 2>/dev/null", { ignoreError: true });
   const requestedProvider = isNonInteractive() ? getNonInteractiveProvider() : null;
   const requestedModel = isNonInteractive() ? getNonInteractiveModel(requestedProvider || "build") : null;
@@ -2015,8 +2022,13 @@ async function setupNim(gpu) {
     options.push({
       key: "ollama",
       label:
-        `Local Ollama (localhost:11434)${ollamaRunning ? " — running" : ""}` +
-        (ollamaRunning ? " (suggested)" : ""),
+        `Local Ollama — WSL${ollamaRunning ? " (running)" : ""}`,
+    });
+  }
+  if (winOllamaRunning) {
+    options.push({
+      key: "ollama-win",
+      label: "Local Ollama — Windows (running)",
     });
   }
   if (EXPERIMENTAL && gpu && gpu.nimCapable) {
@@ -2050,7 +2062,8 @@ async function setupNim(gpu) {
     } else {
       const suggestions = [];
       if (vllmRunning) suggestions.push("vLLM");
-      if (ollamaRunning) suggestions.push("Ollama");
+      if (ollamaRunning) suggestions.push("Ollama (WSL)");
+      if (winOllamaRunning) suggestions.push("Ollama (Windows)");
       if (suggestions.length > 0) {
         console.log(`  Detected local inference option${suggestions.length > 1 ? "s" : ""}: ${suggestions.join(", ")}`);
         console.log("");
@@ -2265,8 +2278,11 @@ async function setupNim(gpu) {
         }
       }
       break;
-    } else if (selected.key === "ollama") {
-      if (!ollamaRunning) {
+    } else if (selected.key === "ollama" || selected.key === "ollama-win") {
+      useWinOllama = selected.key === "ollama-win";
+      if (useWinOllama) {
+        console.log("  ✓ Using Ollama on Windows host");
+      } else if (!ollamaRunning) {
         console.log("  Starting Ollama...");
         // On WSL2, binding to 0.0.0.0 creates a dual-stack socket that Docker
         // cannot reach via host-gateway. The default 127.0.0.1 binding works
@@ -2274,37 +2290,73 @@ async function setupNim(gpu) {
         const ollamaEnv = isWsl() ? "" : "OLLAMA_HOST=0.0.0.0:11434 ";
         run(`${ollamaEnv}ollama serve > /dev/null 2>&1 &`, { ignoreError: true });
         sleep(2);
+      } else {
+        console.log("  ✓ Using Ollama on localhost:11434");
       }
-      console.log("  ✓ Using Ollama on localhost:11434");
       provider = "ollama-local";
       credentialEnv = "OPENAI_API_KEY";
       endpointUrl = getLocalProviderBaseUrl(provider);
       while (true) {
-        const installedModels = getOllamaModelOptions(runCapture);
+        // When using Windows Ollama, list and pull models via cmd.exe so they
+        // go to the Windows model store (which the gateway can reach).
+        const winOllamaCmd = useWinOllama
+          ? (cmd) => runCapture(`cmd.exe /c "${cmd}" 2>/dev/null`, { ignoreError: true })
+          : null;
+        const installedModels = winOllamaCmd
+          ? parseOllamaList(winOllamaCmd("ollama list"))
+          : getOllamaModelOptions(runCapture);
         if (isNonInteractive()) {
           model = requestedModel || getDefaultOllamaModel(runCapture, gpu);
         } else {
-          model = await promptOllamaModel(gpu);
+          model = await promptOllamaModel(gpu, winOllamaCmd ? installedModels : null);
         }
-        const probe = prepareOllamaModel(model, installedModels);
-        if (!probe.ok) {
-          console.error(`  ${probe.message}`);
-          if (isNonInteractive()) {
-            process.exit(1);
+        if (winOllamaCmd) {
+          // Pull and warm up on Windows Ollama
+          if (!installedModels.includes(model)) {
+            console.log(`  Pulling Ollama model on Windows: ${model}`);
+            run(`cmd.exe /c "ollama pull ${model}"`, { ignoreError: true });
           }
-          console.log("  Choose a different Ollama model or select Other.");
-          console.log("");
-          continue;
-        }
-        preferredInferenceApi = await validateOpenAiLikeSelection(
-          "Local Ollama",
-          getLocalProviderValidationBaseUrl(provider),
-          model,
-          null,
-          "Choose a different Ollama model or select Other."
-        );
-        if (!preferredInferenceApi) {
-          continue;
+          console.log(`  Loading Ollama model: ${model}`);
+          winOllamaCmd(`ollama run ${model} --keepalive 15m exit`);
+          // Validate the model is accessible from the gateway
+          const winTags = winOllamaCmd("ollama list");
+          if (!winTags || !winTags.includes(model)) {
+            console.error(`  Failed to pull model '${model}' on Windows Ollama.`);
+            if (isNonInteractive()) process.exit(1);
+            console.log("  Choose a different Ollama model or select Other.");
+            console.log("");
+            continue;
+          }
+          // Skip WSL-side validation — WSL can't reach Windows localhost,
+          // but the gateway can via host-gateway. Detect API support via cmd.exe.
+          const responsesCheck = winOllamaCmd(
+            `curl -sf -o nul -w %%{http_code} http://localhost:11434/v1/responses -H "Content-Type: application/json" -d "{\\"model\\":\\"${model}\\",\\"input\\":\\"test\\"}"`
+          );
+          preferredInferenceApi = responsesCheck && responsesCheck.trim() !== "404"
+            ? "openai-responses"
+            : "openai-completions";
+          console.log(`  ${preferredInferenceApi === "openai-responses" ? "Responses" : "Chat completions"} API available — OpenClaw will use ${preferredInferenceApi}.`);
+        } else {
+          const probe = prepareOllamaModel(model, installedModels);
+          if (!probe.ok) {
+            console.error(`  ${probe.message}`);
+            if (isNonInteractive()) {
+              process.exit(1);
+            }
+            console.log("  Choose a different Ollama model or select Other.");
+            console.log("");
+            continue;
+          }
+          preferredInferenceApi = await validateOpenAiLikeSelection(
+            "Local Ollama",
+            getLocalProviderValidationBaseUrl(provider),
+            model,
+            null,
+            "Choose a different Ollama model or select Other."
+          );
+          if (!preferredInferenceApi) {
+            continue;
+          }
         }
         break;
       }
@@ -2395,13 +2447,13 @@ async function setupNim(gpu) {
   }
   }
 
-  return { model, provider, endpointUrl, credentialEnv, preferredInferenceApi, nimContainer };
+  return { model, provider, endpointUrl, credentialEnv, preferredInferenceApi, nimContainer, useWinOllama };
 }
 
 // ── Step 5: Inference provider ───────────────────────────────────
 
 // eslint-disable-next-line complexity
-async function setupInference(sandboxName, model, provider, endpointUrl = null, credentialEnv = null) {
+async function setupInference(sandboxName, model, provider, endpointUrl = null, credentialEnv = null, opts = {}) {
   step(4, 7, "Setting up inference provider");
   runOpenshell(["gateway", "select", GATEWAY_NAME], { ignoreError: true });
 
@@ -2434,23 +2486,34 @@ async function setupInference(sandboxName, model, provider, endpointUrl = null, 
     });
     runOpenshell(["inference", "set", "--no-verify", "--provider", "vllm-local", "--model", model]);
   } else if (provider === "ollama-local") {
-    const validation = validateLocalProvider(provider, runCapture);
-    if (!validation.ok) {
-      console.error(`  ${validation.message}`);
-      console.error("  On macOS, local inference also depends on OpenShell host routing support.");
-      process.exit(1);
+    // Skip WSL-side localhost validation when using Windows Ollama — WSL can't
+    // reach Windows localhost, but the gateway can via host-gateway.
+    if (!opts.useWinOllama) {
+      const validation = validateLocalProvider(provider, runCapture);
+      if (!validation.ok) {
+        console.error(`  ${validation.message}`);
+        console.error("  On macOS, local inference also depends on OpenShell host routing support.");
+        process.exit(1);
+      }
     }
     const baseUrl = getLocalProviderBaseUrl(provider);
     upsertProvider("ollama-local", "openai", "OPENAI_API_KEY", baseUrl, {
       OPENAI_API_KEY: "ollama",
     });
     runOpenshell(["inference", "set", "--no-verify", "--provider", "ollama-local", "--model", model]);
-    console.log(`  Priming Ollama model: ${model}`);
-    run(getOllamaWarmupCommand(model), { ignoreError: true });
-    const probe = validateOllamaModel(model, runCapture);
-    if (!probe.ok) {
-      console.error(`  ${probe.message}`);
-      process.exit(1);
+    if (opts.useWinOllama) {
+      // Skip WSL-side warmup/validation — WSL can't reach Windows Ollama on
+      // localhost, but the gateway can via host-gateway. Model was already
+      // validated during selection.
+      console.log(`  ✓ Using Windows Ollama model: ${model}`);
+    } else {
+      console.log(`  Priming Ollama model: ${model}`);
+      run(getOllamaWarmupCommand(model), { ignoreError: true });
+      const probe = validateOllamaModel(model, runCapture);
+      if (!probe.ok) {
+        console.error(`  ${probe.message}`);
+        process.exit(1);
+      }
     }
   }
 
@@ -3021,6 +3084,7 @@ async function onboard(opts = {}) {
     let credentialEnv = session?.credentialEnv || null;
     let preferredInferenceApi = session?.preferredInferenceApi || null;
     let nimContainer = session?.nimContainer || null;
+    let useWinOllama = false;
     const resumeProviderSelection =
       resume &&
       session?.steps?.provider_selection?.status === "complete" &&
@@ -3038,6 +3102,7 @@ async function onboard(opts = {}) {
       credentialEnv = selection.credentialEnv;
       preferredInferenceApi = selection.preferredInferenceApi;
       nimContainer = selection.nimContainer;
+      useWinOllama = selection.useWinOllama || false;
       onboardSession.markStepComplete("provider_selection", {
         sandboxName,
         provider,
@@ -3063,7 +3128,7 @@ async function onboard(opts = {}) {
       onboardSession.markStepComplete("inference", { sandboxName, provider, model, nimContainer });
     } else {
       startRecordedStep("inference", { sandboxName, provider, model });
-      await setupInference(GATEWAY_NAME, model, provider, endpointUrl, credentialEnv);
+      await setupInference(GATEWAY_NAME, model, provider, endpointUrl, credentialEnv, { useWinOllama });
       delete process.env.NVIDIA_API_KEY;
       if (nimContainer) {
         registry.updateSandbox(sandboxName, { nimContainer });
